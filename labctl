@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# labctl — unified launcher for the Project AirSim UAV sim lab (host-native).
+# Implements the SITL slice of airsim-simlab-sitl-hitl-ubuntu2604.md §4:
+#   labctl up --mode {sitl-batch|sitl-live} [--robot F] [--scene F] [--client K] [--record]
+#   labctl down
+#   labctl status
+#   labctl preflight        (standalone port/VRAM/vulkan check)
+#
+# Supervision (§4): each process runs as a transient systemd --user service, so
+# `down` (systemctl stop) kills the whole cgroup tree, UE orphans included.
+# GPU pinning (§1.3): dGPU forced via VK_ICD_FILENAMES + PRIME/Optimus env.
+# Arbitration (§7): a single-session mutex; `up` refuses while a session is live.
+# HITL (M3) and the CI sidecar are out of scope for this tool version.
+set -uo pipefail
+
+# ---- config (env-overridable) ------------------------------------------------
+LAB_ROOT=${LAB_ROOT:-/srv/lab}
+DEFAULT_ENV=${DEFAULT_ENV:-blocks-ue5.2}   # dir name under $LAB_ROOT/envs, chosen with --env
+PX4_BUILD=${PX4_BUILD:-$LAB_ROOT/artifacts/px4-v1.12.3}
+PX4_SRC=${PX4_SRC:-/home/serhiiseletskyi/PX4-Autopilot}
+SIM_CONFIG=${SIM_CONFIG:-$LAB_ROOT/configs/sim_config}
+VENV=${VENV:-/home/serhiiseletskyi/airsim-venv}
+QGC_APPIMAGE=${QGC_APPIMAGE:-/home/serhiiseletskyi/Applications/QGroundControl-x86_64.AppImage}
+CLIENT_DIR=${CLIENT_DIR:-/home/serhiiseletskyi/ProjectAirSim/client/python/example_user_scripts}
+HARNESS=${HARNESS:-/home/serhiiseletskyi/airsim-ci}
+UE_VER=${UE_VER:-5.2}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+
+STATE=$LAB_ROOT/session.lock            # single-session mutex + live-state
+PORTS=(8989 8990 4560 14540)            # topics services px4-sim offboard
+SIM_UNIT=pas-sim
+PX4_UNIT=pas-px4
+
+# dGPU pin (§1.3). VK_ICD_FILENAMES makes the A2000 the only Vulkan device.
+GPU_ENV=(
+  "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json"
+  "__NV_PRIME_RENDER_OFFLOAD=1"
+  "__VK_LAYER_NV_optimus=NVIDIA_only"
+  "__GLX_VENDOR_LIBRARY_NAME=nvidia"
+)
+
+log(){ printf '\033[36m[labctl]\033[0m %s\n' "$*"; }
+err(){ printf '\033[31m[labctl] %s\033[0m\n' "$*" >&2; }
+uctl(){ systemctl --user "$@"; }
+
+# ---- helpers -----------------------------------------------------------------
+port_listen(){ ss -tlnH 2>/dev/null | grep -qE ":$1\b"; }  # a server is bound+listening
+port_any(){    ss -tanH 2>/dev/null | grep -qE ":$1\b"; }  # any socket incl TIME-WAIT (drain check)
+procs_up(){ pgrep -f Blocks-Linux >/dev/null 2>&1 || pgrep -f 'px4_sitl_default/bin/px4' >/dev/null 2>&1; }
+
+vram_used(){ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1; }
+
+stop_units(){
+  uctl stop "$SIM_UNIT.service" "$PX4_UNIT.service" >/dev/null 2>&1
+  pkill -f Blocks-Linux 2>/dev/null
+  pkill -f 'px4_sitl_default/bin/px4' 2>/dev/null
+}
+
+preflight(){  # returns 0 if clean; $1=verbose. LISTEN-based so a draining TIME-WAIT is not a leak.
+  local ok=1
+  command -v vulkaninfo >/dev/null && \
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json vulkaninfo --summary >/dev/null 2>&1 \
+    || { err "vulkaninfo: NVIDIA Vulkan not usable"; ok=0; }
+  for p in "${PORTS[@]}"; do
+    port_listen "$p" && { err "port $p has a live listener"; ok=0; }
+  done
+  pgrep -f Blocks-Linux >/dev/null 2>&1 && { err "stray Blocks process"; ok=0; }
+  pgrep -f 'px4_sitl_default/bin/px4' >/dev/null 2>&1 && { err "stray px4 process"; ok=0; }
+  if [ "${1:-}" = "-v" ] && [ "$ok" = 1 ]; then
+    port_any 4560 && log "preflight clean (4560 draining in TIME-WAIT; VRAM $(vram_used) MiB)" \
+                  || log "preflight clean (VRAM baseline $(vram_used) MiB)"
+  fi
+  return $((1-ok))
+}
+
+sha_short(){ [ -f "$1" ] && sha256sum "$1" | cut -c1-12 || echo "missing"; }
+
+start_qgc(){  # sitl-live only. PX4 SITL forwards MAVLink to udp/14550; QGC auto-discovers.
+  if pgrep -f -i QGroundControl >/dev/null 2>&1; then
+    log "      QGC already running (auto-discovers PX4 on udp/14550)"
+  elif [ -x "$QGC_APPIMAGE" ]; then
+    setsid env DISPLAY="${DISPLAY:-:0}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" "$QGC_APPIMAGE" >/dev/null 2>&1 &
+    log "      QGC launched ($QGC_APPIMAGE)"
+  else
+    err "      QGC not found at $QGC_APPIMAGE — skipping autostart"
+  fi
+}
+
+write_manifest(){  # $1=rundir $2=mode $3=scene $4=robot $5=client $6=env
+  local rundir=$1 mode=$2 scene=$3 robot=$4 client=$5 env=${6:-}
+  local drv; drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+  local fork; fork=$(git -C /home/serhiiseletskyi/ProjectAirSim rev-parse --short HEAD 2>/dev/null)
+  local px4id; px4id=$(git -C "$PX4_SRC" describe --tags 2>/dev/null)
+  local clock; clock=$(grep -o '"type"[[:space:]]*:[[:space:]]*"[a-z-]*"' "$SIM_CONFIG/$scene" 2>/dev/null | grep -iE 'steppable|real-time' | head -1 | grep -oE 'steppable|real-time')
+  cat > "$rundir/manifest.json" <<EOF
+{
+  "stamp": "$(basename "$rundir")",
+  "mode": "$mode",
+  "ue_env": "$env",
+  "scene": "$scene",
+  "robot": "$robot",
+  "scene_sha12": "$(sha_short "$SIM_CONFIG/$scene")",
+  "robot_sha12": "$(sha_short "$SIM_CONFIG/$robot")",
+  "clock": "${clock:-unknown}",
+  "client": "$client",
+  "airsim_fork_commit": "${fork:-unknown}",
+  "ue_version": "$UE_VER",
+  "px4_artifact": "${px4id:-unknown}",
+  "px4_bin_sha12": "$(sha_short "$PX4_BUILD/bin/px4")",
+  "nvidia_driver": "${drv:-unknown}",
+  "gpu_pin": "VK_ICD_FILENAMES=nvidia_icd.json",
+  "host": "$(cat /sys/class/dmi/id/product_name 2>/dev/null)",
+  "os": "$(. /etc/os-release; echo "$VERSION")"
+}
+EOF
+}
+
+# ---- commands ----------------------------------------------------------------
+cmd_status(){
+  if [ -f "$STATE" ]; then
+    log "session LIVE:"; sed 's/^/    /' "$STATE"
+  else
+    log "no live session"
+  fi
+  local up=""
+  for p in "${PORTS[@]}"; do port_listen "$p" && up+="$p "; done
+  log "ports listening: ${up:-none}"
+  log "sim unit:  $(uctl is-active $SIM_UNIT.service 2>/dev/null)   px4 unit: $(uctl is-active $PX4_UNIT.service 2>/dev/null)"
+  log "VRAM used: $(vram_used) MiB"
+}
+
+cmd_down(){
+  log "tearing down..."
+  stop_units
+  # poll for processes to die and listen sockets to free (UE takes several seconds)
+  for i in $(seq 1 15); do
+    procs_up || port_listen 8989 || port_listen 8990 || port_listen 4560 || break
+    sleep 2
+  done
+  rm -f "$STATE"
+  if preflight; then log "down complete — postflight clean"; else err "postflight NOT clean (see above)"; return 1; fi
+}
+
+cmd_up(){
+  local mode="" robot="robot_quadrotor_px4_sitl.jsonc" scene="scene_px4_sitl.jsonc"
+  local client="" record=0 env="$DEFAULT_ENV"
+  while [ $# -gt 0 ]; do case "$1" in
+    --mode)   mode=$2; shift 2;;
+    --env)    env=$2; shift 2;;
+    --robot)  robot=$2; shift 2;;
+    --scene)  scene=$2; shift 2;;
+    --client) client=$2; shift 2;;
+    --record) record=1; shift;;
+    *) err "unknown arg: $1"; return 2;;
+  esac; done
+  case "$mode" in
+    sitl-batch) : "${client:=smoke}";;
+    sitl-live)  : "${client:=none}";;
+    *) err "usage: labctl up --mode {sitl-batch|sitl-live} [--env NAME] [--robot F] [--scene F] [--client smoke|demo|none] [--record]"; return 2;;
+  esac
+
+  [ -f "$STATE" ] && { err "session already live (labctl down first):"; sed 's/^/    /' "$STATE"; return 1; }
+  [ -f "$SIM_CONFIG/$scene" ] || { err "scene not found: $SIM_CONFIG/$scene"; return 1; }
+
+  # resolve the chosen environment + its per-world launcher (Blocks.sh, DynamicCity.sh, ...)
+  local ENV_DIR=$LAB_ROOT/envs/$env
+  [ -d "$ENV_DIR" ] || { err "env not found: $ENV_DIR (see: ls $LAB_ROOT/envs)"; return 1; }
+  local LAUNCHER; LAUNCHER=$(basename "$(ls "$ENV_DIR"/*.sh 2>/dev/null | head -1)" 2>/dev/null)
+  [ -n "$LAUNCHER" ] && [ -x "$ENV_DIR/$LAUNCHER" ] || { err "no executable *.sh launcher in $ENV_DIR"; return 1; }
+
+  local stamp; stamp=$(date +%Y%m%d-%H%M%S)
+  local rundir=$LAB_ROOT/runs/$stamp; mkdir -p "$rundir"
+  write_manifest "$rundir" "$mode" "$scene" "$robot" "$client" "$env"
+
+  log "up: mode=$mode scene=$scene client=$client run=$rundir"
+  stop_units; sleep 2
+  preflight -v || { err "preflight dirty — aborting"; return 1; }
+
+  # --- sim ---
+  local render; [ "$mode" = sitl-live ] && render="-windowed -ResX=1280 -ResY=720" || render="-RenderOffScreen"
+  log "[1/3] launching sim: env=$env launcher=$LAUNCHER ($render)..."
+  systemd-run --user --unit="$SIM_UNIT" --collect \
+    --setenv=DISPLAY="${DISPLAY:-:0}" --setenv=WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+    --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    $(printf -- '--setenv=%s ' "${GPU_ENV[@]}") \
+    --working-directory="$ENV_DIR" \
+    -- bash -c "exec ./$LAUNCHER $render -log" >/dev/null 2>&1
+  for i in $(seq 1 90); do port_listen 8989 && break; uctl is-active $SIM_UNIT.service >/dev/null 2>&1 || { err "sim unit died"; uctl status $SIM_UNIT.service --no-pager | tail -8; cmd_down; return 1; }; sleep 2; done
+  port_listen 8989 || { err "sim never opened 8989"; cmd_down; return 1; }
+  log "      sim up on 8989/8990"
+
+  for i in $(seq 1 45); do port_any 4560 || break; sleep 2; done
+  port_any 4560 && { err "tcp/4560 still occupied"; cmd_down; return 1; }
+
+  # --- PX4 ---
+  log "[2/3] launching PX4 SITL v1.12.3 (native)..."
+  local px4run=$rundir/px4-rundir; rm -rf "$px4run"; mkdir -p "$px4run"
+  systemd-run --user --unit="$PX4_UNIT" --collect \
+    --setenv=PX4_SIM_MODEL=iris --working-directory="$px4run" \
+    -- bash -c "exec '$PX4_BUILD/bin/px4' -d '$PX4_BUILD/etc' -s etc/init.d-posix/rcS -t '$PX4_SRC/test_data'" \
+    >/dev/null 2>&1
+  for i in $(seq 1 30); do
+    uctl status $PX4_UNIT.service --no-pager 2>/dev/null | grep -q 'Waiting for simulator' && break
+    journalctl --user -u $PX4_UNIT.service --no-pager 2>/dev/null | grep -q 'Waiting for simulator' && break
+    uctl is-active $PX4_UNIT.service >/dev/null 2>&1 || { err "PX4 unit died"; cmd_down; return 1; }
+    sleep 2
+  done
+  journalctl --user -u $PX4_UNIT.service --no-pager > "$rundir/px4.log" 2>/dev/null
+  grep -q 'Waiting for simulator' "$rundir/px4.log" || { err "PX4 never reached simulator wait"; tail -12 "$rundir/px4.log"; cmd_down; return 1; }
+  log "      PX4 listening on tcp/4560"
+
+  # QGC autostart for interactive mode (leaves the user's ground station alone on down)
+  [ "$mode" = sitl-live ] && start_qgc
+
+  # --- session state ---
+  { echo "mode=$mode"; echo "stamp=$stamp"; echo "rundir=$rundir"; echo "scene=$scene"; echo "started=$(date -Iseconds 2>/dev/null || echo n/a)"; } > "$STATE"
+
+  # --- client ---
+  local result=0
+  case "$client" in
+    smoke) script=$HARNESS/smoke_test_px4.py;;
+    demo)  script=$HARNESS/demo_flight.py;;
+    none)  script="";;
+    *) err "unknown client: $client"; script="";;
+  esac
+  if [ -n "$script" ]; then
+    log "[3/3] running client ($client)..."
+    ( cd "$CLIENT_DIR" && timeout 300 "$VENV/bin/python" "$script" --scene "$scene" ) 2>&1 | tee "$rundir/client.log"
+    result=${PIPESTATUS[0]}
+    # record result into manifest
+    python3 - "$rundir/manifest.json" "$result" <<'PY' 2>/dev/null || true
+import json,sys
+p,r=sys.argv[1],int(sys.argv[2])
+d=json.load(open(p)); d["client_result"]="PASS" if r==0 else f"FAIL({r})"; json.dump(d,open(p,"w"),indent=2)
+PY
+  else
+    log "[3/3] no client (mode=$mode) — sim + PX4 left running for interactive use"
+  fi
+
+  [ "$record" = 1 ] && { cp -f "$rundir"/*.log "$rundir/" 2>/dev/null; log "records in $rundir"; }
+
+  if [ "$mode" = sitl-batch ]; then
+    log "batch complete (result=$result) — tearing down"
+    cmd_down
+    [ "$result" = 0 ] && log "RESULT: PASS" || err "RESULT: FAIL ($result)"
+    return "$result"
+  else
+    log "live session up. viewport windowed on ${DISPLAY:-:0}. 'labctl status' / 'labctl down'."
+    log "  manifest: $rundir/manifest.json"
+    return 0
+  fi
+}
+
+# ---- dispatch ----------------------------------------------------------------
+case "${1:-}" in
+  up)        shift; cmd_up "$@";;
+  down)      cmd_down;;
+  status)    cmd_status;;
+  preflight) preflight -v && log "OK" || { err "preflight dirty"; exit 1; };;
+  *) cat >&2 <<EOF
+labctl — Project AirSim SITL lab launcher
+  labctl up --mode sitl-batch [--client smoke|demo] [--record]   headless lockstep test, tears down, exit code = result
+  labctl up --mode sitl-live  [--client none|demo]  [--record]   windowed viewport, stays up for interactive use
+  labctl down                                                     stop everything, verify clean
+  labctl status                                                   what's running
+  labctl preflight                                                check ports/VRAM/vulkan only
+EOF
+    exit 2;;
+esac

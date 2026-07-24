@@ -1,0 +1,27 @@
+diff --git a/ros/projectairsim_ros2_cpp/CMakeLists.txt b/ros/projectairsim_ros2_cpp/CMakeLists.txt
+index 6cb56fe..2bfa050 100644
+--- a/ros/projectairsim_ros2_cpp/CMakeLists.txt
++++ b/ros/projectairsim_ros2_cpp/CMakeLists.txt
+@@ -21,6 +21,22 @@ find_package(sensor_msgs REQUIRED)
+ find_package(std_msgs REQUIRED)
+ find_package(tf2_ros REQUIRED)
+ 
++# Compat shim: ROS 2 Lyrical removed the deprecated ament_target_dependencies()
++# macro. Map it to modern target_link_libraries using the packages' exported
++# CMake targets (libraries export <pkg>::<pkg>; message pkgs export ${<pkg>_TARGETS}).
++if(NOT COMMAND ament_target_dependencies)
++  macro(ament_target_dependencies _tgt)
++    foreach(_dep ${ARGN})
++      if(TARGET ${_dep}::${_dep})
++        target_link_libraries(${_tgt} ${_dep}::${_dep})
++      endif()
++      if(DEFINED ${_dep}_TARGETS)
++        target_link_libraries(${_tgt} ${${_dep}_TARGETS})
++      endif()
++    endforeach()
++  endmacro()
++endif()
++
+ # ROS2 RMW implementations load the generated type support at runtime.
+ # Keep interface libraries shared even though the Project AirSim C++ client
+ # builds its third-party transport dependencies as static libraries.

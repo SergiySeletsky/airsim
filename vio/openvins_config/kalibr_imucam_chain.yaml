@@ -1,0 +1,18 @@
+%YAML:1.0
+# ProjectAirSim DownCamera: 400x225, 90deg FOV pinhole (fx=fy=W/(2 tan(fov/2))=200),
+# downward-facing (body rpy 0 -90 0). Extrinsic below is a best-effort downward
+# mapping (cam optical Z = body down); calibrate/verify against the bridge tf.
+cam0:
+  T_cam_imu:
+    - [0.0,  1.0, 0.0, 0.0]
+    - [-1.0, 0.0, 0.0, 0.0]
+    - [0.0,  0.0, 1.0, 0.0]
+    - [0.0,  0.0, 0.0, 1.0]
+  cam_overlaps: []
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [200.0, 200.0, 200.0, 112.5]
+  resolution: [400, 225]
+  rostopic: /ProjectAirsim/Drone1/DownCamera/scene_camera
+  timeshift_cam_imu: 0.0

@@ -1,0 +1,7 @@
+logs/
+px4-rundir/
+px4rundir/
+__pycache__/
+*.pyc
+runs/
+*.mcap
